@@ -100,6 +100,61 @@ object CoreConfigManager {
 
         val json = JsonUtil.parseString(raw)?.takeIf { it.isJsonObject }?.asJsonObject ?: return result
 
+        // Merge the app's enabled routing rules into custom JSON without rewriting
+        // existing user rules or overriding an explicitly configured domain strategy.
+        val routingJson = json.get("routing")?.takeIf { it.isJsonObject }?.asJsonObject
+            ?: JsonObject().also { json.add("routing", it) }
+        val originalDomainStrategy = routingJson.get("domainStrategy")
+            ?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }
+            ?.asString
+        if (!routingJson.has("rules") || !routingJson.get("rules").isJsonArray) {
+            routingJson.add("rules", JsonArray())
+        }
+        val originalRulesJson = routingJson.get("rules").asJsonArray
+        val customConfig = JsonUtil.fromJsonSafe(JsonUtil.toJson(json), V2rayConfig::class.java)
+            ?: return result
+        val originalRuleCount = customConfig.routing.rules.size
+        configureRouting(configContext, customConfig, emptyMap())
+        val generatedRules = customConfig.routing.rules
+            .drop(originalRuleCount)
+            .mapNotNull { rule -> JsonUtil.parseString(JsonUtil.toJson(rule)) }
+
+        // Keep the user's explicit rules first, then place app rules before a
+        // generic catch-all (for example tcp,udp -> proxy).
+        val uniqueGeneratedRules = generatedRules.filter { generated ->
+            originalRulesJson.none { existing -> existing == generated }
+        }
+        if (uniqueGeneratedRules.isNotEmpty()) {
+            val mergedRules = JsonArray()
+            var inserted = false
+            originalRulesJson.forEach { existing ->
+                val isGenericCatchAll = existing.takeIf { it.isJsonObject }?.asJsonObject?.let { rule ->
+                    val hasSpecificMatcher = listOf(
+                        "ip", "domain", "process", "port", "sourcePort",
+                        "source", "user", "protocol", "inboundTag", "attrs"
+                    ).any { key -> rule.has(key) && !rule.get(key).isJsonNull }
+                    !hasSpecificMatcher &&
+                        (rule.has("outboundTag") || rule.has("balancerTag"))
+                } == true
+                if (!inserted && isGenericCatchAll) {
+                    uniqueGeneratedRules.forEach { mergedRules.add(it) }
+                    inserted = true
+                }
+                mergedRules.add(existing)
+            }
+            if (!inserted) {
+                uniqueGeneratedRules.forEach { mergedRules.add(it) }
+            }
+            routingJson.add("rules", mergedRules)
+        }
+        // configureRouting uses the app preference for normal profiles. For custom
+        // JSON, only supply that default when the user did not set one explicitly.
+        if (originalDomainStrategy != null) {
+            routingJson.addProperty("domainStrategy", originalDomainStrategy)
+        } else {
+            routingJson.addProperty("domainStrategy", customConfig.routing.domainStrategy)
+        }
+
         // Inject or remove traffic statistics configuration based on user preference
         if (MmkvManager.decodeSettingsBool(AppConfig.PREF_SPEED_ENABLED) == true) {
             if (!json.has("stats")) {
