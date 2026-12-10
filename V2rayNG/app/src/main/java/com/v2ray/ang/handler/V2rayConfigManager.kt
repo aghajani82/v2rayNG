@@ -3,6 +3,8 @@ package com.v2ray.ang.handler
 import android.content.Context
 import android.text.TextUtils
 import android.util.Log
+import com.google.gson.JsonArray
+import com.google.gson.JsonObject
 import com.v2ray.ang.AppConfig
 import com.v2ray.ang.R
 import com.v2ray.ang.dto.ConfigResult
@@ -105,7 +107,64 @@ object V2rayConfigManager {
      */
     private fun getV2rayCustomConfig(guid: String, config: ProfileItem): ConfigResult {
         val raw = MmkvManager.decodeServerRaw(guid) ?: return ConfigResult(false)
-        return ConfigResult(true, guid, raw)
+        val result = ConfigResult(true, guid, raw)
+
+        val json = JsonUtil.parseString(raw) ?: return result
+        val routingJson = json.get("routing")?.takeIf { it.isJsonObject }?.asJsonObject
+            ?: JsonObject().also { json.add("routing", it) }
+        val originalDomainStrategy = routingJson.get("domainStrategy")
+            ?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }
+            ?.asString
+        if (!routingJson.has("rules") || !routingJson.get("rules").isJsonArray) {
+            routingJson.add("rules", JsonArray())
+        }
+        val originalRulesJson = routingJson.get("rules").asJsonArray
+
+        // Reuse the legacy app's own routing generator so the selected Iran Lite
+        // channel and all enabled user rules are applied exactly as for normal profiles.
+        val customConfig = JsonUtil.fromJson(JsonUtil.toJson(json), V2rayConfig::class.java)
+        val originalRuleCount = customConfig.routing.rules.size
+        getRouting(customConfig)
+        val generatedRules = customConfig.routing.rules
+            .drop(originalRuleCount)
+            .mapNotNull { rule -> JsonUtil.parseString(JsonUtil.toJson(rule)) }
+
+        val uniqueGeneratedRules = generatedRules.filter { generated ->
+            originalRulesJson.none { existing -> existing == generated }
+        }
+        if (uniqueGeneratedRules.isNotEmpty()) {
+            val mergedRules = JsonArray()
+            var inserted = false
+            originalRulesJson.forEach { existing ->
+                val isGenericCatchAll = existing.takeIf { it.isJsonObject }?.asJsonObject?.let { rule ->
+                    val hasSpecificMatcher = listOf(
+                        "ip", "domain", "process", "port", "sourcePort",
+                        "source", "user", "protocol", "inboundTag", "attrs"
+                    ).any { key -> rule.has(key) && !rule.get(key).isJsonNull }
+                    !hasSpecificMatcher &&
+                        (rule.has("outboundTag") || rule.has("balancerTag"))
+                } == true
+                if (!inserted && isGenericCatchAll) {
+                    uniqueGeneratedRules.forEach { mergedRules.add(it) }
+                    inserted = true
+                }
+                mergedRules.add(existing)
+            }
+            if (!inserted) {
+                uniqueGeneratedRules.forEach { mergedRules.add(it) }
+            }
+            routingJson.add("rules", mergedRules)
+        }
+
+        // Preserve an explicitly configured domain strategy in custom JSON.
+        if (originalDomainStrategy != null) {
+            routingJson.addProperty("domainStrategy", originalDomainStrategy)
+        } else {
+            routingJson.addProperty("domainStrategy", customConfig.routing.domainStrategy)
+        }
+
+        result.content = JsonUtil.toJsonPretty(json) ?: raw
+        return result
     }
 
     /**
