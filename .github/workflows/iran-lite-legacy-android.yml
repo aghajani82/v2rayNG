@@ -98,6 +98,13 @@ jobs:
         run: |
           cd dist
           for checksum in *.sha256; do sha256sum --check "$checksum"; done
-          gh release create iran-lite-android-legacy-preview.1 ./* --target "$SOURCE_SHA" \
-            --title 'Iran Lite for older Android Preview 1' --prerelease --latest=false \
-            --notes 'v2rayNG 1.10.25 and Xray 25.10.15 with the shared Iran Lite routes, including ChatGPT proxy exceptions. APKs for Android API 21+ in ARM 32-bit and ARM 64-bit variants. The package is debug-signed and has a separate app ID. Minimum SDK and APK contents were verified in CI. On-device Android 5 testing is pending.'
+          tag='iran-lite-android-legacy-preview.1'
+          title='Iran Lite for older Android Preview 1'
+          notes='v2rayNG 1.10.25 and Xray 25.10.15 with the shared Iran Lite routes, including ChatGPT proxy exceptions. APKs for Android API 21+ in ARM 32-bit and ARM 64-bit variants. The package is debug-signed and has a separate app ID. Minimum SDK and APK contents were verified in CI. On-device Android 5 testing is pending.'
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --target "$SOURCE_SHA" --title "$title" --notes "$notes" --prerelease
+            gh release upload "$tag" ./* --clobber
+          else
+            gh release create "$tag" ./* --target "$SOURCE_SHA" \
+              --title "$title" --prerelease --latest=false --notes "$notes"
+          fi
